@@ -22,7 +22,8 @@
 //   4. 停收期间 valid/data/sof/eof 保持不变；
 //   5. 恢复后读完两段拍数 <= 1040（104 ms @10 kHz）；
 //   6. 共 1024 个握手拍；
-//   7. RSTTEST：复位清空待读/valid，重新攒满后触发、数据正确。
+//   7. pend_seg：两次触发被接受后报 2，读完后归零；
+//   8. RSTTEST：复位清空待读/valid，重新攒满后触发、数据正确。
 // =============================================================================
 `timescale 1ns/1ps
 
@@ -48,15 +49,20 @@ module tb_stamp_capture;
     integer t0, gap, stop_len, early_en, rst_test;
     integer cycle, rcycle, t1, stop_end;
     integer resume_cycle, beats, seg_idx, cur_seg;
+    integer last_beat_cycle, idle_wait;
     integer hold_viol, data_errs, expect_val;
     integer log_fd, beat_fd, i;
-    reg [255:0] log_path, beat_path, vcd_path;
+    integer fin_wait;
+    integer exp_pend, exp_pend_max;
+    reg [1023:0] log_path, beat_path, vcd_path;
     reg        log_en, beat_en, vcd_en;
     reg [DATA_W-1:0] hold_data;
     reg              hold_sof, hold_eof, hold_seen;
     integer reset_cycle, trig_after_rst;
     reg      post_rst;
     reg      early_fired;
+    reg      pend2_seen, pend2_expected;
+    reg      prev_armed, prev_done;
 
     // 时钟
     initial clk = 1'b0;
@@ -93,6 +99,16 @@ module tb_stamp_capture;
         stop_end       = t0 + stop_len;
         reset_cycle    = t0 + 200;
         trig_after_rst = 400;          // 复位释放后第 400 拍重新触发（已 armed）
+        // pend 可达 2 的条件：trig1 不晚于段 0 末拍交付（否则段 0 先读完，
+        // pend 峰值为 1，属正确行为而非缺陷）
+        if (rst_test)
+            pend2_expected = 1'b1;     // 复位后两触发相邻（间隔 1 拍）
+        else if (stop_len > 0)
+            pend2_expected = (gap <= stop_len + SEG_LEN - 1);
+        else
+            pend2_expected = (gap <= SEG_LEN + 1);
+        // 读段计时须扣除「段 0 读完后空等 trig1」的拍数（无数据可读，非吞吐问题）
+        idle_wait = (gap > stop_len + SEG_LEN) ? gap - stop_len - SEG_LEN : 0;
     end
 
     // 主激励：negedge 驱动，随后 posedge 由 DUT 采样
@@ -170,6 +186,9 @@ module tb_stamp_capture;
         hold_viol = 0; data_errs = 0;
         resume_cycle = -1; hold_seen = 1'b0;
         early_fired = 1'b0;
+        pend2_seen = 1'b0; fin_wait = 0;
+        exp_pend = 0; exp_pend_max = 0;
+        prev_armed = 1'b0; prev_done = 1'b0;
 
         if (log_en) begin
             log_fd = $fopen(log_path, "w");
@@ -187,11 +206,31 @@ module tb_stamp_capture;
             if (!rst_n) begin
                 beats = 0; seg_idx = 0; cur_seg = 0;
                 hold_seen = 1'b0;
+                pend2_seen = 1'b0; fin_wait = 0;
+                exp_pend = 0; exp_pend_max = 0;
+                prev_armed = 1'b0; prev_done = 1'b0;
             end else begin
                 // armed 前触发应被忽略
                 if (early_en && rcycle == 100) early_fired = 1'b1;
                 if (early_fired && rcycle > 100 && rcycle < t0 && pend_seg != 0)
                     data_errs = data_errs + 1;
+
+                // pend_seg 逐拍模型：本拍接受的触发（armed 用上一拍值，与
+                // DUT 采样对齐）即计入；上一拍的 eof 交付本拍扣减。
+                exp_pend = exp_pend
+                         + (prev_armed ? (trig0 + trig1) : 0)
+                         - (prev_done ? 1 : 0);
+                if (exp_pend > exp_pend_max) exp_pend_max = exp_pend;
+                if (pend_seg !== exp_pend[1:0]) begin
+                    $display("FAIL pend_seg mismatch at cycle %0d: dut=%0d expect=%0d",
+                             cycle, pend_seg, exp_pend);
+                    data_errs = data_errs + 1;
+                end
+                prev_armed = armed;
+                prev_done  = m_valid && m_ready && m_eof;
+
+                // pend_seg：两次触发被接受后应报 2
+                if (pend_seg == 2'd2) pend2_seen = 1'b1;
 
                 // 记录恢复拍
                 if (resume_cycle < 0 && stop_len > 0 && !rst_test &&
@@ -241,6 +280,7 @@ module tb_stamp_capture;
                                   cur_seg, seg_idx);
 
                     beats = beats + 1;
+                    if (beats == 2 * SEG_LEN) last_beat_cycle = cycle;
                     seg_idx = seg_idx + 1;
                     if (seg_idx == SEG_LEN) begin
                         seg_idx = 0;
@@ -255,13 +295,22 @@ module tb_stamp_capture;
                         m_valid, m_ready, m_data, m_sof, m_eof, m_station);
             end
 
-            if (!rst_test && beats == 2 * SEG_LEN) begin
-                report_normal;
-                $finish;
-            end
-            if (rst_test && post_rst && beats == 2 * SEG_LEN) begin
-                report_rst;
-                $finish;
+            if ((!rst_test || post_rst) && beats == 2 * SEG_LEN) begin
+                // 末拍握手后再等 3 拍：pend_seg 应已归零，随后汇总
+                fin_wait = fin_wait + 1;
+                if (fin_wait == 3) begin
+                    if (pend_seg !== 2'd0) begin
+                        $display("FAIL pend_seg not zero after readout: %0d",
+                                 pend_seg);
+                        data_errs = data_errs + 1;
+                    end
+                    if (pend2_expected && !pend2_seen) begin
+                        $display("FAIL pend_seg never reported 2");
+                        data_errs = data_errs + 1;
+                    end
+                    if (rst_test) report_rst; else report_normal;
+                    $finish;
+                end
             end
         end
     end
@@ -285,16 +334,20 @@ module tb_stamp_capture;
         begin
             if (log_en)  $fclose(log_fd);
             if (beat_en) $fclose(beat_fd);
-            readout_cycles = (stop_len > 0 && resume_cycle > 0)
-                             ? cycle - resume_cycle + 1 : cycle - t0;
+            // 扣除段 0 读完后空等 trig1 的拍数（idle_wait），只计读吞吐
+            readout_cycles = ((stop_len > 0 && resume_cycle > 0)
+                              ? last_beat_cycle - resume_cycle + 1
+                              : last_beat_cycle - t0) - idle_wait;
             $display("==== SIM SUMMARY (normal) ====");
             $display("t0=%0d gap=%0d stop=%0d resume=%0d end=%0d",
-                     t0, gap, stop_len, resume_cycle, cycle);
+                     t0, gap, stop_len, resume_cycle, last_beat_cycle);
             $display("beats=%0d (expect %0d)", beats, 2 * SEG_LEN);
             $display("hold_violations=%0d data_errors=%0d", hold_viol, data_errs);
+            $display("pend_max=%0d (expect %0d)", exp_pend_max,
+                     pend2_expected ? 2 : 1);
             $display("readout_cycles_after_resume=%0d (limit 1040)", readout_cycles);
             if (beats == 2 * SEG_LEN && hold_viol == 0 && data_errs == 0 &&
-                (stop_len == 0 || readout_cycles <= 1040))
+                readout_cycles <= 1040)
                 $display("RESULT: PASS");
             else
                 $display("RESULT: FAIL");

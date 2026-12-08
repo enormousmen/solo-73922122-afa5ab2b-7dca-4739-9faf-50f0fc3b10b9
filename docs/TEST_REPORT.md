@@ -4,6 +4,30 @@
 工具：Icarus Verilog 11.0、Yosys 0.23、Python 3.11（标准库）
 时钟：10 kHz（testbench 半周期 50 us），样本夹具每拍递增，第 `c` 拍值为 `c & 0xFFFF`。
 
+## 0. 本次修复：触发交接丢段
+
+**现象**（T0=512、GAP=1534、STOP=1024）：工位 1 在 2046 拍触发，读端却只
+收到工位 0 的 512 点，`pend_seg` 卡在 1，仿真等到超时。
+
+**根因**：旧 RTL 用 `q0/q1` 移位队列，入队逻辑与读 FSM 在同一个 always 块内
+分别写 `q0/q1`。2046 拍「工位 1 触发被接受」与「段 0 最后一点预取退役
+（deq）」同拍，FSM 的清队列赋值覆盖了入队赋值，工位 1 的描述符被静默丢弃。
+
+**修复**：描述符队列改为「双槽位 + 队首指针」FIFO——入队写空槽、退役只翻转
+队首指针 `hd`、remain 递减只写队首槽，三类写互不冲突；deq 与入队同拍时新
+描述符直接成为新队首，读指针同拍重定向到新段段首，段间零气泡。另将
+`pend_seg_o` 改为独立计数（接受触发 +1、段 eof 交付 −1），满足「两次接受后
+报 2、读完归零」。
+
+**testbench 同步加强**：
+
+- `pend_seg` 逐拍精确模型自检：模型按「本拍接受的触发 +N、上一拍段 eof
+  交付 −1」逐拍推导期望值，每拍与 DUT 比对，任何参数组合下都成立；
+- 「报 2」断言按参数条件化：仅当 trig1 不晚于段 0 末拍交付
+  （`gap ≤ stop+511`）时要求 `pend_seg` 到过 2（否则峰值本应是 1）；
+- 读段计时扣除「段 0 读完后空等 trig1」的拍数（无数据可读的物理等待，
+  非吞吐问题），使 STOP=0 加大 GAP 等组合的计时同样反映真实读吞吐。
+
 ## 1. 仿真场景实测
 
 | 场景 | 参数 | 握手拍 | 数据错误 | 反压违例 | 恢复后读段 | 预算 1040 | 结论 |
@@ -13,10 +37,21 @@
 | armed 前触发应忽略 | EARLY=1 | 1024 | 0 | 0 | 1024 | 满足 | PASS |
 | 同拍双触发 | GAP=0 | 1024 | 0 | 0 | 1024 | 满足 | PASS |
 | 宽触发间隔 | GAP=5 | 1024 | 0 | 0 | 1024 | 满足 | PASS |
+| **触发交接（复现场景）** | **T0=512 GAP=1534 STOP=1024** | 1024 | 0 | 0 | 1024 | 满足 | PASS |
+| 交接前一拍 | GAP=1533 | 1024 | 0 | 0 | 1024 | 满足 | PASS |
+| 交接后一拍 | GAP=1535 | 1024 | 0 | 0 | 1026* | 满足 | PASS |
 | 停收中途复位 | RSTTEST=1 | 1024（复位后） | 0 | 0 | — | — | PASS |
 
-`*` 无停收场景的 1026 是从首触发拍起算的端到端周期（含流水线填充 2 拍）；
-有停收场景的 1024 是从 ready 恢复拍到最后一拍的纯读段周期，两者均 ≤1040。
+`*` 无停收/交接后一拍场景从首触发拍起算含流水线填充/重进 RUN 的 1~2 拍；
+有停收场景是从 ready 恢复拍到末拍的纯读段周期。均 ≤1040。
+
+复现场景逐拍实测（`sim/out/trace_handoff.csv`）：
+
+- 2046 拍：trig1 被接受，`pend_seg` 1→2（与段 0 末点退役同拍，不再丢段）；
+- 2047 拍：段 0 末点 767 交付（eof，station=0）；
+- 2048 拍：段 1 首点 1790 交付（sof，station=1），段间零气泡，`pend` 2→1；
+- 2559 拍：段 1 末点 2301 交付（eof）；2560 拍起 `pend_seg=0`；
+- 恢复（1536 拍）后 1024 拍读完两段，≤1040。
 
 补充压力：GAP=5、STOP=2500（远超规格的 1024）在 RAM_DEPTH=4096 下仍 PASS，
 验证环形缓冲容量余量；STOP 超过 `RAM_DEPTH − 待读点数` 才会因回绕覆盖出错，
@@ -27,12 +62,17 @@
 - **256 点门槛**：复位后 `fill_cnt` 未到 256 时 `armed=0`，EARLY 场景在第 100
   拍注入触发，`pend_seg` 不增加，证明触发被正确忽略。
 - **段内容**：每段 512 点，段内第 i 点实测值 = `(触发拍 − 256 + i) & 0xFFFF`，
-  与 testbench 自检和纯 Python 对照器（`scripts/sim_runner.py`）双重一致，
-  Python 对照输出 `CROSS-CHECK: 0 mismatch(es) over 1024 beats`。
+  与 testbench 自检和纯 Python 对照器（`scripts/sim_runner.py`）双重一致；
+  默认场景与触发交接场景 Python 对照均输出
+  `CROSS-CHECK: 0 mismatch(es) over 1024 beats`。
 - **段界与工位**：每段仅段首拍 `sof=1`、段尾拍 `eof=1`；工位 0 段
-  `station=0`、工位 1 段 `station=1`，按触发顺序送出。
+  `station=0`、工位 1 段 `station=1`，按触发顺序送出，与样本逐拍对齐。
+- **pend_seg 语义**：两次触发被接受后报 2（逐拍模型比对 + `pend2_seen`
+  断言），全部读完后归零（末拍后再等 3 拍断言为 0）；armed 前触发不计数；
+  补充组合（STOP=0+GAP=1534、GAP=2000+STOP=1024 等）下峰值应为 1 时
+  实测 `pend_max=1`，模型逐拍零差异。
 - **反压保持**：停收 1024 拍期间逐拍比对 `valid/data/sof/eof`，
-  `hold_violations=0`，输出全程恒定。
+  `hold_violations=0`，输出全程恒定（工位/段界同在保持寄存器内）。
 - **复位清空**：RSTTEST 在停收中途拉低复位 3 拍，复位生效拍
   `pend_seg=0、m_valid=0、armed=0`；复位后重新攒满 256 点再触发，
   两段 1024 点数据/段界全部正确。
@@ -41,31 +81,34 @@
 
 ## 3. 综合与锁存器（Yosys）
 
-`yosys -s synth/synth.ys`（通用 `-noabc` 流程）：
+`yosys -s synth/synth.ys`（通用 `-noabc` 流程），脚本退出码 0：
 
-- `CHECK`：两次均 `Found and reported 0 problems`；
+- `CHECK`：`Found and reported 0 problems`；
 - 锁存器：`PROC_DLATCH` 对 4 个组合输出均报告 `No latch inferred`，
-  `select -assert-count 0 t:$adl / t:$dlatch` 断言通过，脚本退出码 0；
+  `select -assert-count 0 t:$adl / t:$dlatch` 断言通过；
 - 触发器：环形 RAM 4096×16 = 65536 位映射为 65536 个 `$_DFFE_PP_`，
-  另有 127 个控制/状态触发器（`$_SDFFE_*`/`$_SDFF_*`），无任何 latch；
+  另有 128 个控制/状态触发器（`$_SDFFE_*`/`$_SDFF_*`），无任何 latch；
 - 无目标工艺时 RAM 展开为带使能触发器；指定真实 FPGA 工艺
   （`synth_ice40`/`synth_xilinx` 等）时该同步写、异步读模式推断为块 RAM。
 
 ## 4. 网页
 
-`web/app.py` 仅用 Python 标准库，经本地工具链实测：
+`web/app.py` 仅用 Python 标准库，经本地工具链实测（`python3 -I web/app.py`）：
 
 - `GET /` 返回参数表单（T0/GAP/STOP/armed 前触发/复位）；
 - `POST /run` 调 Icarus 仿真、跑 Python 预期对照、回显 PASS/FAIL 徽章、
   五项指标（握手拍数、对照差异、读段周期、1040 预算、testbench 自检）、
   canvas 波形（数据/valid/ready/sof/eof）与握手表明细；
-- 默认、同拍双触发无停收、armed 前触发、中途复位各表单均返回 PASS。
+- 实测表单场景全部 PASS：默认（512/1/1024）、**触发交接（512/1534/1024）**、
+  同拍双触发（GAP=0）、armed 前触发、中途复位、无停收（STOP=0）、
+  无停收宽间隔（512/1534/0）。
 
 ## 5. 未完成项 / 限制
 
 1. 本机无 Docker 守护进程，未实际执行 `docker compose up`；Dockerfile 与
    compose 文件按 Debian bookworm 官方 `iverilog/yosys/python3` 包编写，
-   网页与仿真逻辑已在等价的本地工具链上完整验证。
+   网页与仿真逻辑已在等价的本地工具链（iverilog 11.0 / yosys 0.23，
+   与 bookworm 仓库版本一致）上完整验证。
 2. Yosys 通用流程未做具体 FPGA 工艺映射（环境缺外部 `berkeley-abc`，
    故用 `-noabc`）；锁存器结论不受影响，上板前需补目标工艺脚本。
 3. 环形缓冲有容量上限：停收拍数 + 待读点数不得超过 RAM_DEPTH，规格内

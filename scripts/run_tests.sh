@@ -45,12 +45,22 @@ run_case "no_stop"   "+T0=512" "+GAP=1"  "+STOP=0"
 run_case "early"     "+T0=512" "+GAP=1"  "+STOP=1024" "+EARLY=1"
 run_case "same_cycle" "+T0=512" "+GAP=0" "+STOP=1024"
 run_case "gap_wide"  "+T0=512" "+GAP=5"  "+STOP=1024"
+# 触发交接边界：工位1 触发拍 = 512+GAP；段0 描述符退役（deq）在 2046 拍
+# GAP=1534 时 trig1 与 deq 同拍（旧实现丢段场景），1533/1535 为前后相邻拍
+run_case "handoff"     "+T0=512" "+GAP=1534" "+STOP=1024"
+run_case "handoff_m1"  "+T0=512" "+GAP=1533" "+STOP=1024"
+run_case "handoff_p1"  "+T0=512" "+GAP=1535" "+STOP=1024"
 run_case "reset"     "+T0=512" "+GAP=1"  "+STOP=1024" "+RSTTEST=1"
 
 echo "------------------------------------------------------------------"
 echo "▶ Python 独立预期波形对照（默认场景）"
 python3 -I "$ROOT/scripts/sim_runner.py" --t0 512 --gap 1 --stop 1024 \
   ${IVL_BASE:+--ivl-base "$IVL_BASE"} | tee "$OUT/crosscheck.txt" | grep -E "CROSS-CHECK|RESULT"
+
+echo "------------------------------------------------------------------"
+echo "▶ Python 独立预期波形对照（触发交接场景 T0=512 GAP=1534 STOP=1024）"
+python3 -I "$ROOT/scripts/sim_runner.py" --t0 512 --gap 1534 --stop 1024 \
+  ${IVL_BASE:+--ivl-base "$IVL_BASE"} | tee "$OUT/crosscheck_handoff.txt" | grep -E "CROSS-CHECK|RESULT"
 
 echo "------------------------------------------------------------------"
 echo "▶ Yosys 综合 + 锁存器检查"
