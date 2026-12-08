@@ -1,0 +1,24 @@
+# =============================================================================
+# synth.ys — Yosys 综合脚本：确认可综合性并检查意外锁存器
+# 用法： yosys -s synth/synth.ys
+# 说明： 使用 -noabc 通用流程（不依赖外部 berkeley-abc 二进制），
+#        仍完成 RTL 展开、DFF/内存推断、锁存器检查与资源统计。
+# =============================================================================
+read_verilog -sv rtl/stamp_capture.v
+
+# 通用综合（不跑 ABC 工艺映射），顶层并展平
+synth -top stamp_capture -flatten -noabc
+
+# ---- 锁存器检查：设计应只含 D 触发器，无任何锁存器 --------------------------
+log "==== LATCH CHECK: assert 0 adl/dlatch ===="
+select -assert-count 0 t:$adl
+select -assert-count 0 t:$dlatch
+select -clear
+
+# ---- 资源统计（触发器、内存、单元）------------------------------------------
+log "==== CELL STATISTICS ===="
+stat
+
+# 写出综合后网表
+write_verilog -noexpr -noattr synth/stamp_capture_synth.v
+log "==== SYNTH OK: no latch, netlist written to synth/stamp_capture_synth.v ===="

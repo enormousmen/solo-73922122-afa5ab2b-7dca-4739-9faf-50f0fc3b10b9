@@ -1,0 +1,16 @@
+# 启动： docker compose up --build
+# 访问： http://localhost:8000
+services:
+  stamp-web:
+    build: .
+    container_name: stamp_capture_web
+    ports:
+      - "8000:8000"
+    volumes:
+      # 挂载工程目录，便于在容器内直接看到仿真/综合产物
+      - .:/app
+    environment:
+      # 容器内 iverilog 位于标准 PATH，留空；如自定义工具链可在此指定 -B 目录
+      IVL_BASE: ""
+    # 仿真为短任务，默认重启策略关闭
+    restart: "no"

@@ -1,0 +1,6 @@
+==== SIM SUMMARY (normal) ====
+t0=512 gap=1 stop=0 resume=-1 end=1538
+beats=1024 (expect 1024)
+hold_violations=0 data_errors=0
+readout_cycles_after_resume=1026 (limit 1040)
+RESULT: PASS

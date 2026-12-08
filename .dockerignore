@@ -1,0 +1,8 @@
+sim/out/
+*.vcd
+*.csv
+synth/stamp_capture_synth.v
+__pycache__/
+*.pyc
+.git/
+*.log

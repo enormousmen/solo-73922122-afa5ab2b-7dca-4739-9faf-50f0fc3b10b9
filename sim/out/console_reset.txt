@@ -1,0 +1,3 @@
+==== SIM SUMMARY (reset test) ====
+post_reset_beats=1024 data_errors=0
+RESULT: PASS

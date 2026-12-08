@@ -1,0 +1,13 @@
+# 仿真与综合产物
+sim/out/
+*.vcd
+*.csv
+synth/stamp_capture_synth.v
+
+# Python
+__pycache__/
+*.pyc
+
+# 临时
+*.log
+tmp/
